@@ -3244,6 +3244,218 @@ export function SetupExplodeEffectModule(target,center=new THREE.Vector3(0,0,0),
     }
 }
 
+///Explode Slider Effect事件工具
+
+///預設樣式說明：
+/// 1. 樣式插在 <head> 最前面 —— 頁面 CSS / fx_ui.css 用相同選擇器（如 .explode-deck）就能覆蓋，不需要 !important
+///    （不用 :where()，否則權重為 0，會被頁面的 * { margin:0; padding:0; } reset 蓋掉）
+/// 2. 常用參數都開成 CSS 變數，可在頁面 CSS 或 options.cssVars 設定，例如：
+///      #render-container .explode-deck { --explode-bottom: 80px; --explode-width: 400px; }
+///
+/// 可用變數（括號內為預設值）：
+///   位置   --explode-left (37.5%，有 container 時 50%)  --explode-bottom (30px)  --explode-top (30px，top-center 用)
+///          --explode-inset (30px，bottom-left / bottom-right 用)  --explode-z (10)
+///   尺寸   --explode-width (600px)  --explode-max-width (75% - 32px，有 container 時 100% - 32px)
+///          --explode-padding (20px 40px)  --explode-gap (15px)  --explode-radius (4px)
+///   外觀   --panel-bg  --border-color  --explode-blur (15px)
+///   文字   --explode-font ('Space Mono', monospace)  --explode-font-size (0.7rem)  --text-dim
+///   滑桿   --explode-track-height (4px)  --explode-track-color  --explode-thumb-size (20px)
+///          --explode-thumb-border (4px solid #111)  --accent-color  --accent-glow
+const EXPLODE_SLIDER_CSS = `
+.explode-deck {
+    position: fixed;
+    left: var(--explode-left, 37.5%);
+    bottom: var(--explode-bottom, 30px);
+    transform: translateX(-50%);
+    width: var(--explode-width, 600px);
+    max-width: var(--explode-max-width, calc(75% - 32px));
+    box-sizing: border-box;
+    background: var(--panel-bg, rgba(10, 10, 10, 0.18));
+    backdrop-filter: blur(var(--explode-blur, 15px));
+    -webkit-backdrop-filter: blur(var(--explode-blur, 15px));
+    border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+    padding: var(--explode-padding, 20px 40px);
+    border-radius: var(--explode-radius, 4px);
+    display: flex; flex-direction: column; gap: var(--explode-gap, 15px);
+    z-index: var(--explode-z, 10);
+}
+/* 有指定 container 時：以 container 為基準（container 需為 position: relative / absolute） */
+.explode-deck.in-container {
+    position: absolute;
+    left: var(--explode-left, 50%);
+    max-width: var(--explode-max-width, calc(100% - 32px));
+}
+/* 預設版位 data-position */
+.explode-deck[data-position="top-center"] {
+    top: var(--explode-top, 30px); bottom: auto;
+}
+.explode-deck[data-position="bottom-left"] {
+    left: var(--explode-inset, 30px); transform: none;
+}
+.explode-deck[data-position="bottom-right"] {
+    left: auto; right: var(--explode-inset, 30px); transform: none;
+}
+.explode-deck .slider-header {
+    display: flex; justify-content: space-between;
+    font-family: var(--explode-font, 'Space Mono', monospace);
+    font-size: var(--explode-font-size, 0.7rem);
+    color: var(--text-dim, rgba(255, 255, 255, 0.6));
+    text-transform: uppercase;
+}
+.explode-deck input[type=range] {
+    -webkit-appearance: none; appearance: none;
+    width: 100%; height: var(--explode-track-height, 4px); margin: 0;
+    background: var(--explode-track-color, rgba(255, 255, 255, 0.1));
+    outline: none; border-radius: 2px;
+}
+.explode-deck input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: var(--explode-thumb-size, 20px); height: var(--explode-thumb-size, 20px);
+    background: var(--accent-color, #ffffff);
+    cursor: pointer; border-radius: 50%;
+    box-shadow: 0 0 15px var(--accent-glow, rgba(255, 59, 48, 0.5));
+    border: var(--explode-thumb-border, 4px solid #111);
+}
+.explode-deck input[type=range]::-moz-range-thumb {
+    /* Firefox 的 thumb 尺寸不含邊框，扣掉左右邊框讓兩邊看起來一樣大 */
+    width: calc(var(--explode-thumb-size, 20px) - 8px); height: calc(var(--explode-thumb-size, 20px) - 8px);
+    background: var(--accent-color, #ffffff);
+    cursor: pointer; border-radius: 50%;
+    box-shadow: 0 0 15px var(--accent-glow, rgba(255, 59, 48, 0.5));
+    border: var(--explode-thumb-border, 4px solid #111);
+}`;
+
+// 建立進度條並初始化爆炸效果
+
+let explodeGroup = null;
+let explodeSliderUI = null;
+
+/**
+ * 建立爆炸圖 slider
+ *
+ * 新寫法（options 物件）：
+ *   FX.SetupExplodeSliderModule(main_model, {
+ *       strength: 1.0,                    // 爆炸強度（預設 1.5）
+ *       title: "Exploded View",           // 標題（預設 "Exploded View Analysis"）
+ *       container: threeContainer,        // 放在哪個元素裡並以它置中（預設 document.body，以整個視窗定位）
+ *       position: "bottom-center",        // bottom-center / top-center / bottom-left / bottom-right
+ *       className: "my-explode",          // 額外加的 class，給頁面 CSS 指定用（可用空白分隔多個）
+ *       cssVars: { "--explode-bottom": "80px", "--explode-width": "400px" },  // 直接設定 CSS 變數
+ *       injectCSS: true,                  // false = 不注入預設樣式，樣式全部寫在 fx_ui.css
+ *       cssStyle: EXPLODE_SLIDER_CSS      // 改用整份自訂樣式
+ *   });
+ *
+ * 舊寫法仍可使用：
+ *   FX.SetupExplodeSliderModule(main_model, 1.0, "Exploded View", threeContainer);
+ *
+ * @returns {HTMLInputElement} slider 元素（slider.closest(".explode-deck") 可取得整個面板）
+ */
+export function SetupExplodeSliderModule(group, options = {}, ...legacyArgs)
+{
+    // 相容舊寫法：(group, strength, title, container, cssStyle)
+    if (typeof options !== "object" || options === null)
+    {
+        const [title, container, cssStyle] = legacyArgs;
+        options = { strength: options, title, container, cssStyle };
+    }
+
+    const {
+        strength = 1.5,
+        title = "Exploded View Analysis",
+        container = document.body,
+        position = "bottom-center",
+        className = "",
+        cssVars = {},
+        injectCSS = true,
+        cssStyle = EXPLODE_SLIDER_CSS
+    } = options;
+
+    explodeGroup = group;
+
+    const center = ReturnModelCenter(group);
+
+    for(let i=0;i<group.children.length;i++)
+    {
+		let part = group.children[i];
+        if (!part.isMesh) continue;
+
+        // 只用零件本身的幾何計算中心，不含掛在底下的引線與號碼球
+        part.geometry.computeBoundingBox();
+        const box = part.geometry.boundingBox.clone().applyMatrix4(part.matrixWorld);
+        if (box.isEmpty()) continue;
+
+        const partCenter = group.worldToLocal(box.getCenter(new THREE.Vector3()));
+        group.children[i].userData.explodeOrigin = part.position.clone();
+		
+        group.children[i].userData.explodeOffset = partCenter.sub(center).multiplyScalar(strength);
+    }
+
+    //收成Slide面板
+    // style 只需要注入一次；放在 <head> 最前面，讓頁面自己的 CSS 永遠可以覆蓋
+	if (injectCSS && !document.getElementById("explode-slider-style"))
+    {
+        const style = document.createElement("style");
+        style.id = "explode-slider-style";
+        style.textContent = cssStyle;
+        document.head.prepend(style);
+    }
+
+    if (explodeSliderUI) explodeSliderUI.remove();   // 重複呼叫時移除舊的
+
+    const deck = document.createElement("div");
+    deck.className = "explode-deck";
+    deck.dataset.position = position;
+    if (className) deck.classList.add(...className.split(/\s+/).filter(Boolean));
+
+    // 有指定 container 時改用 container 定位；container 沒有定位的話補上 relative
+    if (container !== document.body)
+    {
+        deck.classList.add("in-container");
+        if (getComputedStyle(container).position === "static") container.style.position = "relative";
+    }
+
+    // 直接設定 CSS 變數（只作用在這個面板上）
+    for (const [name, value] of Object.entries(cssVars))
+    {
+        deck.style.setProperty(name.startsWith("--") ? name : "--" + name, value);
+    }
+
+    deck.innerHTML = `
+        <div class="slider-header">
+            <span></span>
+            <span class="explode-value">0%</span>
+        </div>
+        <input type="range" min="0" max="1" step="0.01" value="0">`;
+    deck.querySelector(".slider-header span").textContent = title;
+
+    const slider = deck.querySelector("input");
+    const valueLabel = deck.querySelector(".explode-value");
+
+    slider.addEventListener("input", () => {
+        const v = parseFloat(slider.value);
+        valueLabel.textContent = Math.round(v * 100) + "%";
+        SetExplodeProgress(v);
+    });
+
+    container.appendChild(deck);
+    explodeSliderUI = deck;
+
+    return slider;
+}
+
+function SetExplodeProgress(value)
+{
+    if (!explodeGroup) return;
+    const t = THREE.MathUtils.clamp(value, 0, 1);
+
+    for (const part of explodeGroup.children)
+    {
+        const { explodeOrigin, explodeOffset } = part.userData;
+        if (!explodeOrigin) continue;
+        part.position.copy(explodeOrigin).addScaledVector(explodeOffset, t);
+    }
+}
+
 /**
  * 檢查指定的物件（或其任何一層父節點）是否包含特定名稱
  * @param {THREE.Object3D} node - 當前的 Three.js 物件/Mesh
