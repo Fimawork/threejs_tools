@@ -2,7 +2,7 @@
 <html>
 	<head>
 		<meta charset="utf-8">
-		<title>Raycaster Event | fx_functions</title>
+		<title>Color Picker Popup | fx_functions</title>
 		<link rel="stylesheet" type="text/css" href="fx_ui.css">
 		<style type="text/css">
 	
@@ -62,7 +62,6 @@
 			import * as THREE from 'three';
 			import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 			import * as FX from './fx_functions.js';
-			import * as FXM from './fx_materials.js';
 			import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 			import { Inspector } from 'three/addons/inspector/Inspector.js';
 
@@ -110,36 +109,33 @@
 					model.scale.set(1, 1, 1);
 
 					model.traverse(function (object) {
-							if (object.name.includes("part_"))FX.ReturnBufferGeometry(object, null, null, scene);
-						});
+						if (object.name.includes("part_"))FX.ReturnBufferGeometry(object, null, null, scene);
+					});
 				});
 
-				
-
+				///導入Raycaster工具
 				FX.SetupRaycasterEvent(scene,camera,renderer);
 
 				renderer.setAnimationLoop(animate);
 				window.addEventListener('resize', onWindowResize);
 
+				///接收事件(選取到物件時)，觸發目標任務
 				window.addEventListener('Select', DoSomething);
+
+				///接收事件(取消選取時)，觸發目標任務
 				window.addEventListener('Deselect', ResetFuntion);
 
-				///1.導入Outline工具
-				FX.SetupOutlinePass({edgeStrength_value:5.0,thisScene:scene,thisCamera:camera,thisRenderer:renderer});
-
-				// 2. 宣告 dosomething 時，將 event 放在參數列
 				function DoSomething(event) 
 				{
-				  	// 透過 event.detail 取得從 SetOutlineEffect 傳過來的資料
+				  	// 透過 event.detail 取得被選取的物件
 				 	const target = event.detail?.selectedTarget;
 				
 				  	if (target) 
 					{
 				  	  	console.log('選中了物件：', target.name, target);
 
-					    FX.SetOutlineEffect( target );
-
-				  	  	//例如顯示Outline效果
+					    ///1.生成調色盤（再點其他零件會直接切換對象）
+					    FX.SetupColorPickerPopup(target, { container: threeContainer });
 				  	} 
 				}
 
@@ -147,9 +143,8 @@
 				{
 					console.log("取消選取物件");
 
-					FX.SetOutlineEffect( null );
-
-					//例如取消Outline效果
+					///2.關閉調色盤（點空白處，或按調色盤右上角 ✕ / Esc 都會觸發 Deselect）
+					FX.SetupColorPickerPopup(null);
 				}
 
 
@@ -167,28 +162,27 @@
 				controls.update();
 				renderer.render(scene, camera);
 
-				///3.使用Outline時必須載入renderPipeline
-				FX.renderPipeline.render();
+
+				///如果有 renderPipeline 時只用它渲染，不要再呼叫 renderer.render(scene, camera)
+				/// 同一幀渲染兩次會讓材質的顏色變更只更新到第一次（看不到的那次），調色盤改色後畫面不會更新
+				//FX.renderPipeline.render();
 			}
 
 		
 const code_content = `
 		
-// ColorPaletteHUD工具使用範例 
+// ColorPickerPopup工具使用範例 
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import * as FX from './fx_functions.js';
-import * as FXM from './fx_materials.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { Inspector } from 'three/addons/inspector/Inspector.js';
 
 let scene, camera, renderer, controls;
 let threeContainer = document.getElementById("render-container");
 
-let sheen_model = new THREE.Object3D();
-
-const CameraDefaultPos = new THREE.Vector3(2.5, 5, 5);
+const CameraDefaultPos = new THREE.Vector3(150.563,124.197,281.439);
 const ControlsTargetDefaultPos = new THREE.Vector3(0, 0, 0);
 
 init();
@@ -198,7 +192,7 @@ async function init()
 	FX.SetupEnvironment("cloud");
 
 	scene = new THREE.Scene();
-	camera = new THREE.PerspectiveCamera(24, threeContainer.clientWidth / threeContainer.clientHeight, 0.1, 100);
+	camera = new THREE.PerspectiveCamera(24, threeContainer.clientWidth / threeContainer.clientHeight, 0.1, 1000);
 	renderer = new THREE.WebGPURenderer({ antialias: true });
 	renderer.inspector = new Inspector();
 	renderer.setSize(threeContainer.clientWidth, threeContainer.clientHeight);
@@ -222,45 +216,51 @@ async function init()
 
 	const loader_cushion = new GLTFLoader();
 	loader_cushion.setDRACOLoader(FX.dracoLoader);
-	loader_cushion.load('./models/cushion.glb', function ( gltf ) {
+	loader_cushion.load('./models/RubiksCube.glb', function ( gltf ) {
 
 		const model = gltf.scene;
-		model.position.set(0, 0, -1);
-		model.scale.set(0.0025, 0.0025, 0.0025);
+		model.position.set(0, 0, 0);
+		model.scale.set(1, 1, 1);
 
-		const original_material=FXM.InstMaterial(0x9b8235,0.9,0.5,0,1.5,0.5,false,1,true);
-
-		model.traverse( function ( object ) {
-        	    
-			if ( object.isMesh )
-        	    {	
-        	        object.material=original_material;
-        	    }
-        });
-
-		scene.add(model);
-
-		const sheen_material=original_material.clone();
-
-		///1.進行Sheen處理(天鵝絨、絲綢或細微絨毛)
-		FXM.SheenEffect(sheen_material,1,0xffffff,0.5);
-
-		sheen_model=model.clone();
-		scene.add(sheen_model);
-
-		sheen_model.traverse( function ( object ) {
-            if ( object.isMesh )
-            {	
-                object.material=sheen_material;
-            }
-        });
-
-		sheen_model.position.z=1;
-
+		model.traverse(function (object) {
+			if (object.name.includes("part_"))FX.ReturnBufferGeometry(object, null, null, scene);
+		});
 	});
+
+	///導入Raycaster工具
+	FX.SetupRaycasterEvent(scene,camera,renderer);
 
 	renderer.setAnimationLoop(animate);
 	window.addEventListener('resize', onWindowResize);
+
+	///接收事件(選取到物件時)，觸發目標任務
+	window.addEventListener('Select', DoSomething);
+
+	///接收事件(取消選取時)，觸發目標任務
+	window.addEventListener('Deselect', ResetFuntion);
+
+	function DoSomething(event) 
+	{
+	  	// 透過 event.detail 取得被選取的物件
+	 	const target = event.detail?.selectedTarget;
+				
+	  	if (target) 
+		{
+	  	  	console.log('選中了物件：', target.name, target);
+
+		    ///1.生成調色盤（再點其他零件會直接切換對象）
+		    FX.SetupColorPickerPopup(target, { container: threeContainer });
+	  	} 
+	}
+
+	function ResetFuntion()
+	{
+		console.log("取消選取物件");
+
+		///2.關閉調色盤（點空白處，或按調色盤右上角 ✕ / Esc 都會觸發 Deselect）
+		FX.SetupColorPickerPopup(null);
+	}
+
 
 }
 
@@ -275,6 +275,11 @@ function animate(timestamp)
 {
 	controls.update();
 	renderer.render(scene, camera);
+
+
+	///如果有 renderPipeline 時只用它渲染，不要再呼叫 renderer.render(scene, camera)
+	/// 同一幀渲染兩次會讓材質的顏色變更只更新到第一次（看不到的那次），調色盤改色後畫面不會更新
+	//FX.renderPipeline.render();
 }
 	
 `;

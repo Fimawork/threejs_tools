@@ -3116,9 +3116,15 @@ export function SetupBloomPass(thisScene,thisCamera,thisRenderer,thisThreshold=1
 
 
 ///Raycaster事件工具
+
+// 最後一次點擊的螢幕座標與 canvas，給 ColorPickerPopup 等 UI 決定出現位置用
+let lastRaycastPointer = null;   // { clientX, clientY }
+let lastRaycastElement = null;   // renderer.domElement
+
 export function SetupRaycasterEvent(thisScene,thisCamera,thisRenderer)
 {
     const domElement = thisRenderer.domElement;
+    lastRaycastElement = domElement;
 
     // 用於紀錄按下的位置，過濾拖曳/旋轉視角的誤觸
     let startX = 0;
@@ -3143,6 +3149,9 @@ export function SetupRaycasterEvent(thisScene,thisCamera,thisRenderer)
           return; // 正在拖曳/旋轉，忽略點擊
         }
 
+        // 記錄點擊位置（event.detail.pointer 也帶出去，外部可自行使用）
+        lastRaycastPointer = { clientX: event.clientX, clientY: event.clientY };
+
         //正確計算 Normalized Device Coordinates (NDC)
         const rect = domElement.getBoundingClientRect();
         pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
@@ -3160,7 +3169,7 @@ export function SetupRaycasterEvent(thisScene,thisCamera,thisRenderer)
   
             ///發送事件，用來觸發自定義事件
             window.dispatchEvent(new CustomEvent('Select', { 
-              detail: { selectedTarget: hitObject } 
+              detail: { selectedTarget: hitObject, pointer: lastRaycastPointer }
             }));
         }
 
@@ -3454,6 +3463,501 @@ function SetExplodeProgress(value)
         if (!explodeOrigin) continue;
         part.position.copy(explodeOrigin).addScaledVector(explodeOffset, t);
     }
+}
+
+///Color Picker Popup工具
+///搭配 Raycaster：點到模型時開啟調色盤、讀取並修改該零件顏色；按 ✕（或 Esc）關閉並發出 Deselect 取消選取
+///
+///只改點到的零件：第一次修改顏色時才 clone 該零件的材質（每個零件只 clone 一次），原本的材質記在 WeakMap，可用「重設」還原
+///
+/// 可用 CSS 變數（括號內為預設值），可寫在頁面 CSS 的 .color-picker-popup 上，或用 options.cssVars 設定：
+///   外觀   --panel-bg  --border-color  --cp-blur (15px)  --cp-radius (4px)  --cp-z (20)
+///   尺寸   --cp-width (220px)  --cp-padding (14px)  --cp-gap (10px)  --cp-sv-height (140px)
+///   文字   --cp-font ('Space Mono', monospace)  --cp-font-size (0.7rem)  --text-dim  --cp-text (rgba(255,255,255,0.9))
+///   其他   --cp-thumb-border (2px solid #fff)
+const COLOR_PICKER_CSS = `
+.color-picker-popup {
+    position: absolute;
+    width: var(--cp-width, 220px);
+    box-sizing: border-box;
+    padding: var(--cp-padding, 14px);
+    display: flex; flex-direction: column; gap: var(--cp-gap, 10px);
+    background: var(--panel-bg, rgba(10, 10, 10, 0.35));
+    backdrop-filter: blur(var(--cp-blur, 15px));
+    -webkit-backdrop-filter: blur(var(--cp-blur, 15px));
+    border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+    border-radius: var(--cp-radius, 4px);
+    font-family: var(--cp-font, 'Space Mono', monospace);
+    font-size: var(--cp-font-size, 0.7rem);
+    color: var(--cp-text, rgba(255, 255, 255, 0.9));
+    z-index: var(--cp-z, 20);
+    user-select: none; -webkit-user-select: none;
+    touch-action: none;
+}
+.color-picker-popup .cp-body {
+    display: flex; flex-direction: column; gap: var(--cp-gap, 10px);
+}
+.color-picker-popup .cp-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    color: var(--text-dim, rgba(255, 255, 255, 0.6));
+    text-transform: uppercase;
+}
+.color-picker-popup .cp-title {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.color-picker-popup .cp-close {
+    flex: none; width: 20px; height: 20px; padding: 0;
+    border: none; border-radius: 50%;
+    background: rgba(255, 255, 255, 0.08);
+    color: inherit; font-size: 14px; line-height: 20px; text-align: center;
+    cursor: pointer;
+}
+.color-picker-popup .cp-close:hover { background: rgba(255, 255, 255, 0.2); color: #fff; }
+.color-picker-popup .cp-sv {
+    position: relative; height: var(--cp-sv-height, 140px);
+    border-radius: 3px; cursor: crosshair;
+    background-image:
+        linear-gradient(to top, #000, rgba(0, 0, 0, 0)),
+        linear-gradient(to right, #fff, rgba(255, 255, 255, 0));
+}
+.color-picker-popup .cp-hue {
+    position: relative; height: 10px; border-radius: 5px; cursor: pointer;
+    background: linear-gradient(to right, #f00 0%, #ff0 16.66%, #0f0 33.33%, #0ff 50%, #00f 66.66%, #f0f 83.33%, #f00 100%);
+}
+.color-picker-popup .cp-thumb {
+    position: absolute; width: 12px; height: 12px;
+    border: var(--cp-thumb-border, 2px solid #fff); border-radius: 50%;
+    box-shadow: 0 0 2px rgba(0, 0, 0, 0.6);
+    transform: translate(-50%, -50%); pointer-events: none;
+}
+.color-picker-popup .cp-hue .cp-thumb { top: 50%; }
+.color-picker-popup .cp-row {
+    display: flex; align-items: center; gap: 8px;
+}
+.color-picker-popup .cp-preview {
+    flex: none; width: 28px; height: 22px; border-radius: 3px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+}
+.color-picker-popup .cp-hex {
+    flex: 1; min-width: 0; height: 22px; padding: 0 6px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.15); border-radius: 3px;
+    color: inherit; font: inherit; text-transform: uppercase;
+    outline: none; user-select: text; -webkit-user-select: text;
+}
+.color-picker-popup .cp-hex:focus { border-color: rgba(255, 255, 255, 0.5); }
+.color-picker-popup .cp-reset {
+    flex: none; height: 22px; padding: 0 8px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.15); border-radius: 3px;
+    color: inherit; font: inherit; text-transform: uppercase; cursor: pointer;
+}
+.color-picker-popup .cp-reset:hover { background: rgba(255, 255, 255, 0.2); }
+.color-picker-popup .cp-message {
+    color: var(--text-dim, rgba(255, 255, 255, 0.6));
+}
+/* hidden 屬性要放最後，才能蓋過上面的 display: flex */
+.color-picker-popup [hidden], .color-picker-popup[hidden] { display: none; }`;
+
+let colorPickerUI = null;          // popup DOM 與各元件參照
+let colorPickerTarget = null;      // 目前編輯的 Mesh
+const colorPickerHSV = { h: 0, s: 0, v: 1 };
+
+// mesh -> 原本的 material（或 material 陣列）。用 WeakMap：不會被 clone / 匯出，零件刪除時自動回收
+const colorPickerOriginalMaterials = new WeakMap();
+
+/**
+ * 開啟 / 切換 / 關閉 調色盤
+ *
+ *   FX.SetupColorPickerPopup(target);          // 開啟並編輯 target 的顏色（已開啟時切換對象）
+ *   FX.SetupColorPickerPopup(null);            // 關閉（只關閉，不會發出 Deselect）
+ *
+ *   FX.SetupColorPickerPopup(target, {
+ *       container: threeContainer,             // 放在哪個元素裡（預設：Raycaster 的 canvas 外層元素）
+ *       placement: "cursor",                   // cursor（點擊位置旁）/ top-right / top-left / bottom-right / bottom-left
+ *       margin: 16,                            // 與點擊位置 / 邊緣的距離（px）
+ *       title: "Cube Part",                    // 標題（預設：target.name）
+ *       className: "my-picker",                // 額外 class
+ *       cssVars: { "--panel-bg": "rgba(10,10,10,0.6)" },
+ *       injectCSS: true,                       // false = 不注入預設樣式
+ *       cssStyle: COLOR_PICKER_CSS,            // 改用整份自訂樣式
+ *       onChange: (mesh, hex) => {}            // 顏色改變時的 callback
+ *   });
+ *
+ * 右上角 ✕ 或按 Esc：關閉並發出 window 'Deselect' 事件（等同點擊空白處，Outline 等選取效果會一起取消）
+ */
+export function SetupColorPickerPopup(target, options = {})
+{
+    if (!target)
+    {
+        CloseColorPickerPopup();
+        return;
+    }
+
+    const {
+        container = lastRaycastElement?.parentElement ?? document.body,
+        placement = "cursor",
+        margin = 16,
+        title = null,
+        className = "",
+        cssVars = {},
+        injectCSS = true,
+        cssStyle = COLOR_PICKER_CSS,
+        onChange = null
+    } = options;
+
+    // style 只注入一次，放在 <head> 最前面，頁面 CSS 可直接覆蓋
+    if (injectCSS && !document.getElementById("color-picker-style"))
+    {
+        const style = document.createElement("style");
+        style.id = "color-picker-style";
+        style.textContent = cssStyle;
+        document.head.prepend(style);
+    }
+
+    // 每次開啟都重建 popup（options 可能不同），舊的先移除
+    RemoveColorPickerDOM();
+
+    const mesh = FindColorPickerMesh(target);
+    colorPickerTarget = mesh;
+
+    const ui = BuildColorPickerDOM(title ?? target.name ?? "");
+    ui.onChange = onChange;
+    colorPickerUI = ui;
+
+    if (className) ui.root.classList.add(...className.split(/\s+/).filter(Boolean));
+    for (const [name, value] of Object.entries(cssVars))
+    {
+        ui.root.style.setProperty(name.startsWith("--") ? name : "--" + name, value);
+    }
+
+    if (container !== document.body && getComputedStyle(container).position === "static") container.style.position = "relative";
+    container.appendChild(ui.root);
+
+    // 讀取目前顏色
+    const color = mesh ? GetMeshColor(mesh) : null;
+
+    if (!color)
+    {
+        // 沒有可調整的顏色：只顯示提示與關閉按鈕
+        ui.body.hidden = true;
+        ui.message.hidden = false;
+    }
+    else
+    {
+        // getHexString() 會轉成 sRGB，與 CSS / 畫面上的 HEX 相同色彩空間
+        Object.assign(colorPickerHSV, HexToHSV("#" + color.getHexString()));
+        UpdateColorPickerUI();
+        UpdateColorPickerResetButton();
+    }
+
+    PlaceColorPickerPopup(ui.root, container, placement, margin);
+
+    document.addEventListener("keydown", OnColorPickerKeyDown);
+}
+
+///關閉調色盤（不發出 Deselect）
+export function CloseColorPickerPopup()
+{
+    RemoveColorPickerDOM();
+    colorPickerTarget = null;
+}
+
+///把零件恢復成原本的材質，並釋放 clone 出來的材質
+export function ResetColorPickerMaterial(mesh = colorPickerTarget)
+{
+    if (!mesh || !colorPickerOriginalMaterials.has(mesh)) return;
+
+    const cloned = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    mesh.material = colorPickerOriginalMaterials.get(mesh);
+    colorPickerOriginalMaterials.delete(mesh);
+    cloned.forEach(m => m.dispose());
+
+    // 調色盤正在編輯這個零件時，同步更新畫面
+    if (mesh === colorPickerTarget && colorPickerUI)
+    {
+        const color = GetMeshColor(mesh);
+        if (!color) return;
+        const hex = "#" + color.getHexString();
+        Object.assign(colorPickerHSV, HexToHSV(hex));
+        UpdateColorPickerUI();
+        UpdateColorPickerResetButton();
+        colorPickerUI.onChange?.(mesh, hex);
+    }
+}
+
+function RemoveColorPickerDOM()
+{
+    document.removeEventListener("keydown", OnColorPickerKeyDown);
+    if (colorPickerUI) colorPickerUI.root.remove();
+    colorPickerUI = null;
+}
+
+function OnColorPickerKeyDown(event)
+{
+    // 正在輸入 HEX 時，Esc 只離開輸入框
+    if (event.key !== "Escape") return;
+    if (document.activeElement === colorPickerUI?.hexInput) { colorPickerUI.hexInput.blur(); return; }
+    CloseColorPickerAndDeselect();
+}
+
+///✕ / Esc：關閉並取消選取
+function CloseColorPickerAndDeselect()
+{
+    CloseColorPickerPopup();
+    window.dispatchEvent(new CustomEvent('Deselect'));
+}
+
+///Raycast 點到的一定是 Mesh；若傳入的是 Group，就找第一個有材質的 Mesh
+///不往下 traverse Mesh 的子物件，避免改到掛在零件底下的引線、號碼球
+function FindColorPickerMesh(target)
+{
+    if (target.isMesh) return target;
+
+    let found = null;
+    target.traverse(o => { if (!found && o.isMesh && o.material) found = o; });
+    return found;
+}
+
+function GetMeshMaterials(mesh)
+{
+    return Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+}
+
+function GetMeshColor(mesh)
+{
+    const mat = GetMeshMaterials(mesh).find(m => m && m.color && m.color.isColor);
+    return mat ? mat.color : null;
+}
+
+///第一次修改時才 clone 材質（每個零件只 clone 一次），之後都修改同一顆
+function GetEditableMaterials(mesh)
+{
+    if (!colorPickerOriginalMaterials.has(mesh))
+    {
+        colorPickerOriginalMaterials.set(mesh, mesh.material);
+        mesh.material = Array.isArray(mesh.material)
+            ? mesh.material.map(m => m.clone())
+            : mesh.material.clone();
+    }
+    return GetMeshMaterials(mesh);
+}
+
+function ApplyColorPickerColor(hex)
+{
+    const mesh = colorPickerTarget;
+    if (!mesh) return;
+
+    for (const mat of GetEditableMaterials(mesh))
+    {
+        if (mat && mat.color && mat.color.isColor) mat.color.set(hex);   // hex 字串視為 sRGB，Three.js 會自動轉換
+    }
+
+    UpdateColorPickerResetButton();
+    colorPickerUI?.onChange?.(mesh, hex);
+}
+
+function BuildColorPickerDOM(title)
+{
+    const root = document.createElement("div");
+    root.className = "color-picker-popup";
+    root.innerHTML = `
+        <div class="cp-header">
+            <span class="cp-title"></span>
+            <button type="button" class="cp-close" title="關閉並取消選取" aria-label="Close">×</button>
+        </div>
+        <div class="cp-message" hidden>此物件沒有可調整的顏色</div>
+        <div class="cp-body">
+            <div class="cp-sv"><div class="cp-thumb"></div></div>
+            <div class="cp-hue"><div class="cp-thumb"></div></div>
+            <div class="cp-row">
+                <div class="cp-preview"></div>
+                <input class="cp-hex" type="text" maxlength="7" spellcheck="false">
+                <button type="button" class="cp-reset" title="恢復成原本的材質">Reset</button>
+            </div>
+        </div>`;
+
+    const ui = {
+        root,
+        body:           root.querySelector(".cp-body"),
+        message:        root.querySelector(".cp-message"),
+        sv:             root.querySelector(".cp-sv"),
+        svThumb:        root.querySelector(".cp-sv .cp-thumb"),
+        hue:            root.querySelector(".cp-hue"),
+        hueThumb:       root.querySelector(".cp-hue .cp-thumb"),
+        preview:        root.querySelector(".cp-preview"),
+        hexInput:       root.querySelector(".cp-hex"),
+        resetButton:    root.querySelector(".cp-reset"),
+        onChange: null
+    };
+
+    root.querySelector(".cp-title").textContent = title;
+    root.querySelector(".cp-close").addEventListener("click", CloseColorPickerAndDeselect);
+
+    // 飽和度 / 明度方塊
+    DragOnElement(ui.sv, (x, y) => {
+        colorPickerHSV.s = x;
+        colorPickerHSV.v = 1 - y;
+        CommitColorPickerHSV();
+    });
+
+    // 色相條
+    DragOnElement(ui.hue, (x) => {
+        colorPickerHSV.h = Math.min(x, 0.9999) * 360;
+        CommitColorPickerHSV();
+    });
+
+    // HEX 輸入：Enter 或離開輸入框時套用，格式不對就還原
+    const commitHex = () => {
+        const hex = NormalizeHex(ui.hexInput.value);
+        if (hex)
+        {
+            Object.assign(colorPickerHSV, HexToHSV(hex));
+            ApplyColorPickerColor(hex);
+        }
+        UpdateColorPickerUI();
+    };
+    ui.hexInput.addEventListener("keydown", e => { if (e.key === "Enter") ui.hexInput.blur(); });
+    ui.hexInput.addEventListener("change", commitHex);
+
+    // 重設：恢復原本的材質
+    ui.resetButton.addEventListener("click", () => ResetColorPickerMaterial());
+
+    // popup 上的操作不要影響到後面的 canvas（OrbitControls 的滾輪縮放等）
+    root.addEventListener("wheel", e => e.stopPropagation());
+
+    return ui;
+}
+
+function CommitColorPickerHSV()
+{
+    ApplyColorPickerColor(HSVToHex(colorPickerHSV));
+    UpdateColorPickerUI();
+}
+
+///依 HSV 更新所有 UI（方塊底色、兩個圓點、預覽、HEX 文字）
+function UpdateColorPickerUI()
+{
+    const ui = colorPickerUI;
+    if (!ui) return;
+
+    const { h, s, v } = colorPickerHSV;
+    const hex = HSVToHex(colorPickerHSV);
+
+    ui.sv.style.backgroundColor = `hsl(${h}, 100%, 50%)`;
+    ui.svThumb.style.left = (s * 100) + "%";
+    ui.svThumb.style.top = ((1 - v) * 100) + "%";
+    ui.svThumb.style.background = hex;
+    ui.hueThumb.style.left = (h / 360 * 100) + "%";
+    ui.hueThumb.style.background = `hsl(${h}, 100%, 50%)`;
+    ui.preview.style.background = hex;
+
+    // 使用者正在輸入時不覆蓋輸入框
+    if (document.activeElement !== ui.hexInput) ui.hexInput.value = hex.toUpperCase();
+}
+
+///還沒修改過（沒有 clone 材質）時，Reset 按鈕停用
+function UpdateColorPickerResetButton()
+{
+    if (!colorPickerUI) return;
+    colorPickerUI.resetButton.disabled = !(colorPickerTarget && colorPickerOriginalMaterials.has(colorPickerTarget));
+    colorPickerUI.resetButton.style.opacity = colorPickerUI.resetButton.disabled ? 0.35 : 1;
+}
+
+///在元素上按住拖曳，回傳 0~1 的相對座標；用 pointer capture，拖出元素外也能繼續
+function DragOnElement(element, callback)
+{
+    const update = (event) => {
+        const rect = element.getBoundingClientRect();
+        const x = THREE.MathUtils.clamp((event.clientX - rect.left) / rect.width, 0, 1);
+        const y = THREE.MathUtils.clamp((event.clientY - rect.top) / rect.height, 0, 1);
+        callback(x, y);
+    };
+
+    element.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        element.setPointerCapture(event.pointerId);
+        update(event);
+    });
+    element.addEventListener("pointermove", (event) => {
+        if (element.hasPointerCapture(event.pointerId)) update(event);
+    });
+}
+
+///決定 popup 位置（相對於 container），並限制在 container 範圍內
+function PlaceColorPickerPopup(popup, container, placement, margin)
+{
+    const rect = container === document.body
+        ? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
+        : container.getBoundingClientRect();
+
+    if (container === document.body) popup.style.position = "fixed";
+
+    const w = popup.offsetWidth;
+    const h = popup.offsetHeight;
+    let x, y;
+
+    if (placement === "cursor" && lastRaycastPointer)
+    {
+        // 預設放在點擊位置的右下方；右邊放不下就放左邊，下面放不下就往上
+        const px = lastRaycastPointer.clientX - rect.left;
+        const py = lastRaycastPointer.clientY - rect.top;
+        x = (px + margin + w <= rect.width) ? px + margin : px - margin - w;
+        y = (py + margin + h <= rect.height) ? py + margin : py - margin - h;
+    }
+    else
+    {
+        const p = placement === "cursor" ? "top-right" : placement;
+        x = p.includes("left") ? margin : rect.width - w - margin;
+        y = p.includes("bottom") ? rect.height - h - margin : margin;
+    }
+
+    // 不超出 container
+    x = THREE.MathUtils.clamp(x, 8, Math.max(8, rect.width - w - 8));
+    y = THREE.MathUtils.clamp(y, 8, Math.max(8, rect.height - h - 8));
+
+    popup.style.left = x + "px";
+    popup.style.top = y + "px";
+}
+
+///色彩轉換（全部在 sRGB 0~1 空間計算，與畫面上看到的顏色一致）
+function NormalizeHex(value)
+{
+    if (typeof value !== "string") return null;
+    let hex = value.trim().replace(/^#/, "");
+    if (/^[0-9a-f]{3}$/i.test(hex)) hex = hex.split("").map(c => c + c).join("");
+    return /^[0-9a-f]{6}$/i.test(hex) ? "#" + hex.toLowerCase() : null;
+}
+
+function HexToHSV(hex)
+{
+    const n = parseInt(hex.slice(1), 16);
+    const r = ((n >> 16) & 255) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+
+    let h = 0;
+    if (d !== 0)
+    {
+        if (max === r) h = ((g - b) / d) % 6;
+        else if (max === g) h = (b - r) / d + 2;
+        else h = (r - g) / d + 4;
+        h *= 60;
+        if (h < 0) h += 360;
+    }
+    // 灰階時保留原本的色相，避免拖到灰色後色相條跳回紅色
+    else h = colorPickerHSV.h;
+
+    return { h, s: max === 0 ? 0 : d / max, v: max };
+}
+
+function HSVToHex({ h, s, v })
+{
+    const f = (n) => {
+        const k = (n + h / 60) % 6;
+        return v - v * s * Math.max(0, Math.min(k, 4 - k, 1));
+    };
+    const toHex = (x) => Math.round(x * 255).toString(16).padStart(2, "0");
+    return "#" + toHex(f(5)) + toHex(f(3)) + toHex(f(1));
 }
 
 /**
