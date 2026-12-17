@@ -4299,3 +4299,335 @@ export function InstSectionViewControlPanel({thisCSS=null,range=1}={})
 
 	gui.add( section_params.section, 'Show Plane' ).onChange( v => sectionHelper.visible = v && section_params.section[ 'Enabled' ] );
 }
+
+///量測工具
+// 可同時保留多組量測：點第一點 → 移動滑鼠預覽 → 點第二點完成一組，再點擊會開始下一組
+// Esc：取消還沒完成的那一組；沒有進行中的量測時，離開量測模式
+// Backspace / Delete：刪除最後一組量測
+// 離開量測模式時清除所有量測
+// 點到模型時落在模型表面上（實心端點）；剖視圖開啟時，被切掉（看不見）的部分不會被點到
+// 點在空白處（例如貫穿孔）時，落在「面向相機的平面」上（空心端點）：
+//   第一點 → 平面通過旋轉中心；第二點 → 平面通過第一點，量到的是畫面上的平面距離
+//   正投影的上 / 前 / 右視圖下，等同在工程圖上量兩點的距離
+// 按住 Alt 點擊：忽略模型，一律落在平面上（斜看貫穿孔時點到內壁、或孔後面有其他零件擋住時使用）
+// 平面量測：放第一點時，若相機正對某個軸（上 / 下 / 前 / 右視圖，或自己轉到正對），
+//   第二點會投影到「通過第一點、垂直於該軸」的平面上，只量平面距離，標籤加上 XZ / XY / YZ
+//   每組量測在放第一點時就決定是否投影，之後切換視角也不會改變
+// 以下三個值由 SetupMeasureTool 的 options 設定
+let MEASURE_UNIT_SCALE = 1;         // 模型的 1 單位 × scale = 顯示的數值（例：glb 是公尺、要顯示 mm → 1000）
+let MEASURE_UNIT = "mm";            // 標籤上顯示的單位文字
+let MEASURE_DECIMALS = 1;           // 小數位數
+const MEASURE_COLOR = 0xff5722;     // 量測線顏色（與 .measure-point 的邊框同色）
+const CLICK_MOVE_TOLERANCE = 5;     // 按下到放開移動超過這個像素，視為旋轉視角，不放點
+const MEASURE_LOCK_ANGLE = 1;       // 相機方向和軸的夾角在這個角度（度）以內，視為正對該軸，啟用平面量測
+
+// 正對各軸時的投影平面：normal = 平面法線（也就是被忽略的方向），tag = 標籤上的平面名稱
+const MEASURE_LOCKS = [
+	{ normal: new THREE.Vector3( 0, 1, 0 ), tag: "XZ" },   // 上視圖、下視圖：水平距離
+	{ normal: new THREE.Vector3( 0, 0, 1 ), tag: "XY" },   // 前視圖
+	{ normal: new THREE.Vector3( 1, 0, 0 ), tag: "YZ" },   // 右視圖
+];
+
+const measure = {
+	active: false,
+	group: null,      // 所有量測物件的父層
+	items: [],        // 已完成的量測
+	current: null,    // 進行中的量測（只放了第一點）
+};
+
+// 量測線共用的材質：關閉深度測試，永遠畫在模型前面
+const measureLineMaterial = new THREE.LineBasicNodeMaterial( { color: MEASURE_COLOR, depthTest: false, depthWrite: false } );
+const measureRaycaster = new THREE.Raycaster();
+const measurePointer = new THREE.Vector2();
+let measureTarget=null;
+let measureCamera=null;
+let measureRenderer=null;
+let measureControls=null;
+let measureDownPos = null;
+let measurePreviewEvent = null;
+let measurePreviewPending = false;
+
+/**
+ * 建立距離量測工具
+ *
+ *   FX.SetupMeasureTool(main_model, scene, camera, renderer, controls, { scale: 1, unit: "mm" });
+ *
+ * options：
+ *   scale    模型的 1 單位要乘多少，才是顯示的數值（預設 1）
+ *            確認方法：量一個已知尺寸的物件（例如 100 mm 的校正方塊），量到 100 → 1；量到 0.1 → 1000
+ *   unit     標籤上顯示的單位文字（預設 "mm"），只是文字，不會自動換算
+ *   decimals 小數位數（預設 1）
+ *
+ * 舊寫法（第 6 個參數傳 "mm" / "cm" / "m"）仍可使用，會假設 glb 的單位是公尺來換算
+ */
+export function SetupMeasureTool(target,thisScene,thisCamera,thisRenderer,thisControls,options = {})
+{
+    measureTarget=target;
+    measureRenderer=thisRenderer;
+    measureCamera=thisCamera;
+    measureControls=thisControls;
+
+    // 相容舊寫法：傳入單位字串時，假設 glb 是公尺
+    if ( typeof options === "string" )
+    {
+        const legacyScale = { mm: 1000, cm: 100, m: 1 };
+        options = { scale: legacyScale[ options ] ?? 1000, unit: options in legacyScale ? options : "mm" };
+    }
+
+    const { scale = 1, unit = "mm", decimals = 1 } = options ?? {};
+    MEASURE_UNIT_SCALE = scale;
+    MEASURE_UNIT = unit;
+    MEASURE_DECIMALS = decimals;
+
+	measure.group = new THREE.Group();
+	measure.group.name = "MeasureTool";
+	thisScene.add( measure.group );   // 不放進 main_model，避免影響外框計算
+
+	const dom = measureRenderer.domElement;
+
+	dom.addEventListener( "pointerdown", ( e ) => {
+		if ( ! measure.active || e.button !== 0 ) return;
+		measureDownPos = { x: e.clientX, y: e.clientY };
+	} );
+
+	// 放開時移動很少才算點擊（拖曳是旋轉視角）
+	dom.addEventListener( "pointerup", ( e ) => {
+		if ( ! measure.active || ! measureDownPos || e.button !== 0 ) return;
+		const moved = Math.hypot( e.clientX - measureDownPos.x, e.clientY - measureDownPos.y );
+		measureDownPos = null;
+		if ( moved > CLICK_MOVE_TOLERANCE ) return;
+
+		const pick = PickMeasurePoint( e );
+		if ( pick ) AddMeasurePoint( pick.point, pick.onSurface );
+	} );
+
+	// 放下第一點後，滑鼠移動時預覽（每幀最多算一次，避免模型很大時卡頓；觸控沒有 hover，不預覽）
+	dom.addEventListener( "pointermove", ( e ) => {
+		if ( ! measure.active || ! measure.current || e.pointerType !== "mouse" ) return;
+		measurePreviewEvent = e;
+		if ( measurePreviewPending ) return;
+		measurePreviewPending = true;
+		requestAnimationFrame( () => {
+			measurePreviewPending = false;
+			if ( ! measure.current ) return;
+			const pick = PickMeasurePoint( measurePreviewEvent );
+			if ( pick ) UpdateMeasureItem( measure.current, measure.current.a, pick.point, pick.onSurface );
+		} );
+	} );
+
+	window.addEventListener( "keydown", ( e ) => {
+		if ( ! measure.active ) return;
+		// 正在面板的輸入框打字時（例如 Offset 數值）不處理，避免 Backspace 被攔截
+		const t = e.target;
+		if ( t && ( t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test( t.tagName ) ) ) return;
+
+		if ( e.key === "Escape" )
+		{
+			if ( measure.current ) { RemoveMeasureItem( measure.current ); measure.current = null; }
+			else SetMeasureMode( false );
+		}
+		else if ( e.key === "Backspace" || e.key === "Delete" )
+		{
+			e.preventDefault();
+			if ( measure.current ) { RemoveMeasureItem( measure.current ); measure.current = null; }
+			else if ( measure.items.length ) RemoveMeasureItem( measure.items.pop() );
+		}
+	} );
+}
+
+// 從滑鼠位置取得模型表面上的點；沒點到模型時回傳 null
+function PickSurfacePoint( e )
+{
+	const rect = measureRenderer.domElement.getBoundingClientRect();
+	measurePointer.set(
+		( ( e.clientX - rect.left ) / rect.width ) * 2 - 1,
+		- ( ( e.clientY - rect.top ) / rect.height ) * 2 + 1 );
+	measureRaycaster.setFromCamera( measurePointer, measureCamera );
+
+	// 按住 Alt：不找模型表面，交給 PickMeasurePoint 改用平面取點
+	if ( e.altKey ) return null;
+
+	// 只點看得見的 Mesh：traverseVisible 會連同隱藏物件底下的子物件一起跳過
+	// （Raycaster 本身不會略過 visible = false 的物件）
+	const targets = [];
+	measureTarget.traverseVisible( ( o ) => { if ( o.isMesh ) targets.push( o ); } );
+
+	for ( const hit of measureRaycaster.intersectObjects( targets, false ) )
+	{
+		if ( IsHitClippedBySection( hit ) ) continue;   // 被剖面切掉（看不見）的交點跳過
+		return hit.point.clone();
+	}
+	return null;
+}
+
+// 剖視圖開啟時，裁切群組裡的模型在剖面負側的部分看不見，raycast 不會自動考慮裁切，所以自行判斷
+function IsHitClippedBySection( hit )
+{
+	if ( ! sectionPlane || ! section_params.section[ 'Enabled' ] ) return false;
+
+	// 只有放在裁切群組底下的模型會被剖面切掉
+	let inClipGroup = false;
+	hit.object.traverseAncestors( ( a ) => { if ( sectionClipGroups.includes( a ) ) inClipGroup = true; } );
+
+	return inClipGroup && sectionPlane.distanceToPoint( hit.point ) < 0;
+}
+
+// 量測用的取點：先找模型表面，沒點到模型時改用面向相機的平面，所以點在任何位置都能放點
+const measurePlane = new THREE.Plane();
+const measureViewDir = new THREE.Vector3();
+
+function PickMeasurePoint( e )
+{
+	const surface = PickSurfacePoint( e );   // 會順便設定 measureRaycaster 的射線
+	if ( surface ) return { point: surface, onSurface: true };
+
+	// 第二點用第一點的深度，第一點用旋轉中心的深度
+	const anchor = measure.current ? measure.current.a : measureControls.target;
+	measureCamera.getWorldDirection( measureViewDir );
+	measurePlane.setFromNormalAndCoplanarPoint( measureViewDir, anchor );
+
+	const point = measureRaycaster.ray.intersectPlane( measurePlane, new THREE.Vector3() );
+	return point ? { point, onSurface: false } : null;
+}
+
+// 相機正對某個軸時回傳對應的投影平面設定，否則回傳 null（一般 3D 量測）
+function GetMeasureLock()
+{
+	measureCamera.getWorldDirection( measureViewDir );
+	const minDot = Math.cos( THREE.MathUtils.degToRad( MEASURE_LOCK_ANGLE ) );
+	return MEASURE_LOCKS.find( ( lock ) => Math.abs( measureViewDir.dot( lock.normal ) ) >= minDot ) || null;
+}
+
+// 建立一組量測的顯示物件：量測線、兩個端點、距離標籤
+function CreateMeasureItem( a, onSurface = true )
+{
+	const geometry = new THREE.BufferGeometry();
+	geometry.setAttribute( "position", new THREE.Float32BufferAttribute( new Float32Array( 6 ), 3 ) );
+	const line = new THREE.Line( geometry, measureLineMaterial );
+	line.renderOrder = 999;
+	line.frustumCulled = false;
+	line.raycast = () => {};
+	line.visible = false;
+
+	const markers = [ 0, 1 ].map( () => {
+		const el = document.createElement( "div" );
+		el.className = "measure-point";
+		const marker = new CSS2DObject( el );
+		marker.visible = false;
+		return marker;
+	} );
+
+	const labelEl = document.createElement( "div" );
+	labelEl.className = "measure-label";
+	const label = new CSS2DObject( labelEl );
+	label.visible = false;
+
+	const group = new THREE.Group();
+	group.add( line, markers[ 0 ], markers[ 1 ], label );
+	measure.group.add( group );
+
+	markers[ 0 ].position.copy( a );
+	markers[ 0 ].element.classList.toggle( "free", ! onSurface );
+	markers[ 0 ].visible = true;
+
+	return { group, line, markers, label, a, lock: GetMeasureLock() };
+}
+
+function UpdateMeasureItem( item, a, b, bOnSurface = true )
+{
+	// 平面量測：第二點沿平面法線投影到第一點所在的平面（正投影下畫面位置不變）
+	if ( item.lock )
+	{
+		const n = item.lock.normal;
+		b = b.clone().addScaledVector( n, - n.dot( b.clone().sub( a ) ) );
+	}
+
+	item.markers[ 0 ].position.copy( a );
+	item.markers[ 1 ].position.copy( b );
+	item.markers[ 1 ].element.classList.toggle( "free", ! bOnSurface );
+	item.markers[ 1 ].visible = true;
+
+	const pos = item.line.geometry.getAttribute( "position" );
+	pos.setXYZ( 0, a.x, a.y, a.z );
+	pos.setXYZ( 1, b.x, b.y, b.z );
+	pos.needsUpdate = true;
+	item.line.visible = true;
+
+	const distance = a.distanceTo( b ) * MEASURE_UNIT_SCALE;
+	item.label.element.textContent = distance.toFixed( MEASURE_DECIMALS ) + " " + MEASURE_UNIT;
+	if ( item.lock )
+	{
+		const tag = document.createElement( "span" );
+		tag.className = "measure-tag";
+		tag.textContent = item.lock.tag;
+		item.label.element.appendChild( tag );
+	}
+	item.label.position.copy( a ).add( b ).multiplyScalar( 0.5 );
+	item.label.visible = true;
+}
+
+// 移除一組量測
+// CSS2DObject 只有「自己」被 remove 時才會把 HTML 元素從畫面拿掉，
+// 只移除外層 group 時標籤和端點會殘留在畫面上，所以要逐一移除
+function RemoveMeasureItem( item )
+{
+	for ( const o of [ ...item.markers, item.label ] )
+	{
+		o.removeFromParent();
+		o.element.remove();   // 保險：確保 HTML 元素一定被移除
+	}
+	item.group.removeFromParent();
+	item.line.geometry.dispose();
+}
+
+function AddMeasurePoint( point, onSurface = true )
+{
+	if ( ! measure.current )
+	{
+		measure.current = CreateMeasureItem( point, onSurface );   // 第一點：開始新的一組
+		return;
+	}
+
+	UpdateMeasureItem( measure.current, measure.current.a, point, onSurface );   // 第二點：完成這一組
+	measure.items.push( measure.current );
+	measure.current = null;
+}
+
+function ClearMeasure()
+{
+	if ( measure.current ) RemoveMeasureItem( measure.current );
+	for ( const item of measure.items ) RemoveMeasureItem( item );
+	measure.current = null;
+	measure.items = [];
+}
+
+// 開 / 關量測模式；關閉時清除所有量測
+export function SetMeasureMode( on )
+{
+	if ( ! measureRenderer )
+	{
+		console.warn( "SetMeasureMode：請先呼叫 SetupMeasureTool" );
+		return;
+	}
+
+	measure.active = on;
+	measureDownPos = null;
+	measureRenderer.domElement.style.cursor = on ? "crosshair" : "";
+	if ( ! on ) ClearMeasure();
+
+    const btn = document.getElementById( "btnMeasure" );
+    btn?.classList.toggle( "active", on );
+    btn?.setAttribute( "aria-pressed", on );
+}
+
+// 目前是否在量測模式（給其他功能判斷用，例如量測中暫停點選零件）
+export function IsMeasureMode()
+{
+	return measure.active;
+}
+
+// 切換量測模式
+export function ToggleMeasureMode()
+{
+	SetMeasureMode( ! measure.active );
+}

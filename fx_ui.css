@@ -443,3 +443,51 @@
 {
 	color: #fff;
 }
+
+/* ===== 量測工具 ===== */
+.measure-point
+{
+	width: 10px;
+	height: 10px;
+	border-radius: 50%;
+	background: #fff;
+	border: 2px solid #ff5722;
+	box-sizing: border-box;
+	pointer-events: none;
+}
+
+/* CSS2DRenderer 的標籤層：疊在 canvas 上，且不攔截滑鼠（否則無法旋轉視角與放點） */
+#labelContainer
+{
+	position: absolute;
+	top: 0;
+	left: 0;
+	pointer-events: none;
+	z-index: 1;
+}
+
+/* 點在空白處（不在模型表面上）的端點：空心 */
+.measure-point.free
+{
+	background: transparent;
+}
+
+/* 平面距離的標示（XZ / XY / YZ） */
+.measure-tag
+{
+	margin-left: 6px;
+	font-size: 11px;
+	opacity: 0.65;
+}
+
+.measure-label
+{
+	padding: 3px 8px;
+	border-radius: 6px;
+	background: rgba(0, 0, 0, 0.75);
+	color: #fff;
+	font: 600 13px 'Rajdhani', sans-serif;
+	letter-spacing: 1px;
+	white-space: nowrap;
+	pointer-events: none;
+}

@@ -1,0 +1,334 @@
+<!doctype html>
+<html>
+	<head>
+		<meta charset="utf-8">
+		<title>Distance Measure Tool | fx_functions</title>
+		<link rel="stylesheet" type="text/css" href="fx_ui.css">
+		<style type="text/css">
+
+			*{ 
+				box-sizing: border-box; 
+				margin: 0; 
+				padding: 0; 
+			}
+
+    		body { 
+				display: flex; 
+				width: 100vw; 
+				height: 100vh; 
+				overflow: hidden; 
+			}
+    
+    		/* 左側程式碼編輯區 */
+    		#editor-container {
+    		  width: 50%;
+    		  height: 100%;
+    		  background: #1e1e1e;
+    		}
+
+    		/* 右側 Three.js 渲染區 */
+    		#render-container {
+    		  width: 50%;
+    		  height: 100%;
+    		  position: relative;
+    		}
+    
+    		canvas { 
+				width: 100%; 
+				height: 100%; 
+				display: block; 
+			}
+
+			.btn_holder
+			{
+				position: absolute;
+				bottom: 30px;
+				width: 100%;
+				height: 60px;
+				display: flex;
+				justify-content: center;
+				z-index: 1;
+			}
+
+			#btnMeasure
+			{
+				width: 150px;
+				height: 60px;
+				cursor: pointer;
+                border-radius: 6px;
+				margin: 0 6px;
+                display: flex;
+				justify-content: center;
+                flex-direction:column;
+                text-align:center;
+				font-size: 30px;
+				font-family:'Times New Roman', Times, serif;
+			}
+
+			#btnMeasure:hover
+			{
+				color: white;
+				background-color: #00eeff;
+			}
+
+			/* 量測模式開啟中（SetMeasureMode 會加上 active class） */
+			#btnMeasure.active
+			{
+				color: white;
+				background-color: #00eeff;
+			}
+
+		</style>
+
+		<script type="importmap">
+			{
+			  "imports": {
+			    "three": "https://cdn.jsdelivr.net/npm/three@0.184.0/build/three.webgpu.js",
+			    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.184.0/build/three.webgpu.js",
+			    "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.184.0/build/three.tsl.js",
+			    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.184.0/examples/jsm/"
+			  }
+			}
+		</script>
+	</head>
+
+	<body>
+		<script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.36.1/min/vs/loader.min.js"></script>
+		<div id="editor-container"></div>
+  		<div id="render-container">
+			<div class="btn_holder">
+				<button id="btnMeasure">Measure</button>
+			</div>
+		</div>
+		
+		<script type="module">
+			import * as THREE from 'three';
+			import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+			import * as FX from './fx_functions.js';
+			import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+			import { Inspector } from 'three/addons/inspector/Inspector.js';
+			import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+
+			let scene, camera, renderer, controls;
+			let threeContainer = document.getElementById("render-container");
+
+			const CameraDefaultPos = new THREE.Vector3(0, 0, 30);
+			const ControlsTargetDefaultPos = new THREE.Vector3(0, 0, 0);
+
+			let main_model = new THREE.Object3D();
+			let _btnMeasure = document.getElementById("btnMeasure");
+			let labelRenderer;
+
+			init();
+
+			async function init() {
+				FX.SetupEnvironment("cloud");
+
+				scene = new THREE.Scene();
+				camera = new THREE.PerspectiveCamera(45, threeContainer.clientWidth / threeContainer.clientHeight, 0.1, 100);
+				renderer = new THREE.WebGPURenderer({ antialias: true });
+				renderer.inspector = new Inspector();
+				renderer.setSize(threeContainer.clientWidth, threeContainer.clientHeight);
+				threeContainer.appendChild(renderer.domElement);
+
+				labelRenderer = new CSS2DRenderer();
+				labelRenderer.setSize(threeContainer.clientWidth, threeContainer.clientHeight);
+				labelRenderer.domElement.id = "labelContainer";
+				threeContainer.appendChild( labelRenderer.domElement );
+
+				scene.background = new THREE.Color(0x999999); 
+
+				await renderer.init();
+
+				camera.position.copy(CameraDefaultPos);
+
+				controls = new OrbitControls(camera, renderer.domElement);
+				controls.enablePan = true;
+				controls.panSpeed = 0.4;
+				controls.enableDamping = true;
+				controls.target.copy(ControlsTargetDefaultPos);
+				controls.zoomSpeed = 0.5;
+				controls.update();
+
+				FX.LoadUltraHDRForWebGPU('./textures/hdri/studio_small_09_2k.jpg', scene);
+
+				const loader_logo = new GLTFLoader();
+				loader_logo.setDRACOLoader(FX.dracoLoader);
+				loader_logo.load('./models/logo_fimawork.glb', function ( gltf ) {
+
+						const model = gltf.scene;
+						model.position.set(0, 0, 0);
+						model.scale.set(1, 1, 1);
+
+						model.traverse(function (object) {
+							if (object.name.includes("char_"))FX.ReturnBufferGeometry(object, null, main_model, scene);
+						});
+
+						scene.add(main_model);
+					}
+				);
+
+				///1.建立量測工具：main_model 一開始就存在，模型載入後加進來就量得到
+				///放在載入 callback 外面，模型還沒載入完就按 Measure 也不會出錯
+				FX.SetupMeasureTool(main_model, scene, camera, renderer, controls, { scale: 1, unit: "mm" });
+
+				///2.切換量測模式
+				_btnMeasure.addEventListener('click', () => FX.ToggleMeasureMode());
+
+				renderer.setAnimationLoop(animate);
+				window.addEventListener('resize', onWindowResize);
+			}
+
+			function onWindowResize() 
+			{
+				camera.aspect = threeContainer.clientWidth / threeContainer.clientHeight;
+				camera.updateProjectionMatrix();
+				renderer.setSize(threeContainer.clientWidth, threeContainer.clientHeight);
+				labelRenderer.setSize( threeContainer.clientWidth, threeContainer.clientHeight);
+			}
+
+			function animate(timestamp) 
+			{
+				controls.update();
+				renderer.render(scene, camera);
+				labelRenderer.render( scene, camera );
+			}
+
+			
+			const code_content = `
+		
+// Distance Measure Tool工具使用範例
+
+/*<!-- HTML element -->
+<!-- <head> 內：量測的標籤層、端點、文字樣式都在 fx_ui.css（#labelContainer、.measure-*） -->
+<link rel="stylesheet" type="text/css" href="fx_ui.css">
+
+<!-- <body> 內 -->
+<div id="render-container">
+	<div class="btn_holder">
+		<button id="btnMeasure">Measure</button>
+	</div>
+</div>
+*/
+
+/* 操作方式
+- 按 Measure 進入量測模式：點第一點 → 移動滑鼠預覽 → 點第二點完成一組，可連續量多組
+- 點到模型：端點貼在模型表面（實心點）
+- 點空白處（例如正面看貫穿孔）：端點落在面向相機的平面上（空心點）
+  量孔徑時，第一點先點在孔的邊緣，第二點的深度就會跟第一點一致
+- 按住 Alt 點擊：忽略模型，一律落在平面上（斜看孔時點到內壁、孔後面有零件擋住時使用）
+- Esc：取消進行中的那一組；沒有進行中時離開量測模式
+- Backspace / Delete：刪除最後一組
+- 相機正對 X / Y / Z 軸時放第一點：只量平面距離，標籤加上 XY / XZ / YZ
+*/
+
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import * as FX from './fx_functions.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { Inspector } from 'three/addons/inspector/Inspector.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+
+let scene, camera, renderer, controls;
+let threeContainer = document.getElementById("render-container");
+
+const CameraDefaultPos = new THREE.Vector3(0, 0, 30);
+const ControlsTargetDefaultPos = new THREE.Vector3(0, 0, 0);
+
+let main_model = new THREE.Object3D();
+let _btnMeasure = document.getElementById("btnMeasure");
+let labelRenderer;
+
+init();
+
+async function init() {
+	FX.SetupEnvironment("cloud");
+
+	scene = new THREE.Scene();
+	camera = new THREE.PerspectiveCamera(45, threeContainer.clientWidth / threeContainer.clientHeight, 0.1, 100);
+	renderer = new THREE.WebGPURenderer({ antialias: true });
+	renderer.inspector = new Inspector();
+	renderer.setSize(threeContainer.clientWidth, threeContainer.clientHeight);
+	threeContainer.appendChild(renderer.domElement);
+
+	labelRenderer = new CSS2DRenderer();
+	labelRenderer.setSize(threeContainer.clientWidth, threeContainer.clientHeight);
+	labelRenderer.domElement.id = "labelContainer";
+	threeContainer.appendChild( labelRenderer.domElement );
+
+	scene.background = new THREE.Color(0x999999); 
+
+	await renderer.init();
+
+	camera.position.copy(CameraDefaultPos);
+
+	controls = new OrbitControls(camera, renderer.domElement);
+	controls.enablePan = true;
+	controls.panSpeed = 0.4;
+	controls.enableDamping = true;
+	controls.target.copy(ControlsTargetDefaultPos);
+	controls.zoomSpeed = 0.5;
+	controls.update();
+
+	FX.LoadUltraHDRForWebGPU('./textures/hdri/studio_small_09_2k.jpg', scene);
+
+	const loader_logo = new GLTFLoader();
+	loader_logo.setDRACOLoader(FX.dracoLoader);
+	loader_logo.load('./models/logo_fimawork.glb', function ( gltf ) {
+
+			const model = gltf.scene;
+			model.position.set(0, 0, 0);
+			model.scale.set(1, 1, 1);
+
+			model.traverse(function (object) {
+				if (object.name.includes("char_"))FX.ReturnBufferGeometry(object, null, main_model, scene);
+			});
+
+			scene.add(main_model);
+		}
+	);
+
+	///1.建立量測工具：main_model 一開始就存在，模型載入後加進來就量得到
+	///放在載入 callback 外面，模型還沒載入完就按 Measure 也不會出錯
+	FX.SetupMeasureTool(main_model, scene, camera, renderer, controls, { scale: 1, unit: "mm" });
+
+	///2.切換量測模式
+	_btnMeasure.addEventListener('click', () => FX.ToggleMeasureMode());
+
+	renderer.setAnimationLoop(animate);
+	window.addEventListener('resize', onWindowResize);
+}
+
+function onWindowResize() 
+{
+	camera.aspect = threeContainer.clientWidth / threeContainer.clientHeight;
+	camera.updateProjectionMatrix();
+	renderer.setSize(threeContainer.clientWidth, threeContainer.clientHeight);
+	labelRenderer.setSize( threeContainer.clientWidth, threeContainer.clientHeight);
+}
+
+function animate(timestamp) 
+{
+	controls.update();
+	renderer.render(scene, camera);
+	labelRenderer.render( scene, camera );
+}
+
+`;
+
+			// 3. 載入 Monaco Editor 顯示左側程式碼
+require.config({ paths: { 'vs': 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.36.1/min/vs' }});
+require(['vs/editor/editor.main'], function() {
+  monaco.editor.create(document.getElementById('editor-container'), {
+    value: code_content,
+    language: 'javascript',
+    theme: 'vs-dark',
+    automaticLayout: true
+  });
+});
+
+
+
+		</script>
+	</body>
+</html>
